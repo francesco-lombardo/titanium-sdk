@@ -1630,18 +1630,39 @@ MAKE_SYSTEM_PROP(VIDEO_REPEAT_MODE_ONE, VideoRepeatModeOne);
       ENSURE_TYPE(transform, Ti2DMatrix);
       [picker setCameraViewTransform:[transform matrix]];
     } else if (cameraView != nil && customPicker && ![TiUtils boolValue:@"showControls" properties:args def:YES]) {
-      // No transforms in popover
+    
       CGSize screenSize = [[UIScreen mainScreen] bounds].size;
       UIInterfaceOrientation orientation = [[UIApplication sharedApplication] statusBarOrientation];
       if (!UIInterfaceOrientationIsPortrait(orientation)) {
         screenSize = CGSizeMake(screenSize.height, screenSize.width);
       }
+      
       float cameraAspectRatio = 4.0 / 3.0;
+
+      AVCaptureDevice *captureDevice = [AVCaptureDevice defaultDeviceWithMediaType:AVMediaTypeVideo];
+      if (captureDevice != nil) {
+        AVCaptureDeviceFormat *activeFormat = [captureDevice activeFormat];
+        CMVideoDimensions dimensions = CMVideoFormatDescriptionGetDimensions(activeFormat.formatDescription);
+        if (dimensions.height > 0) {
+          // dimensions are in landscape, so width/height gives the landscape ratio
+          // for portrait preview we want height/width
+          cameraAspectRatio = (float)dimensions.width / (float)dimensions.height;
+        }
+      }
+    
       float camViewHeight = screenSize.width * cameraAspectRatio;
       float scale = screenSize.height / camViewHeight;
-
-      CGAffineTransform translate = CGAffineTransformMakeTranslation(0, (screenSize.height - camViewHeight) / 2.0);
-      picker.cameraViewTransform = CGAffineTransformScale(translate, scale, scale);
+    
+      // only apply scale if preview is smaller than screen (avoid zooming-in unnecessarily)
+      if (scale > 1.0) {
+        CGAffineTransform translate = CGAffineTransformMakeTranslation(0, (screenSize.height - camViewHeight) / 2.0);
+        picker.cameraViewTransform = CGAffineTransformScale(translate, scale, scale);
+      } else {
+        // preview already fills the screen, center it with no scaling
+        CGAffineTransform translate = CGAffineTransformMakeTranslation(0, (screenSize.height - camViewHeight) / 2.0);
+        picker.cameraViewTransform = translate;
+      }
+      
     }
   }
 
