@@ -13,6 +13,7 @@ import android.content.ContentResolver;
 import android.content.ContentValues;
 import android.content.pm.PackageManager;
 import android.database.Cursor;
+import android.hardware.SensorManager;
 import android.net.Uri;
 import android.os.Bundle;
 import android.os.Environment;
@@ -77,6 +78,9 @@ import java.util.concurrent.Executors;
 public class TiCameraXActivity extends TiBaseActivity implements CameraXConfig.Provider
 {
 	private static final String TAG = "TiCameraXActivity";
+	// Degrees the device must travel past a 45 degree quadrant boundary before the target rotation
+	// is changed. Prevents the rotation from flapping while the device is held near a boundary.
+	private static final int ROTATION_HYSTERESIS_DEGREES = 10;
 	private static final Executor executor = Executors.newSingleThreadExecutor();
 	private static final Uri videoUri = null;
 	public static boolean autohide = true;
@@ -103,7 +107,7 @@ public class TiCameraXActivity extends TiBaseActivity implements CameraXConfig.P
 	static ContentResolver contentResolver = TiApplication.getInstance().getContentResolver();
 	static Camera camera;
 	private static ImageCapture imageCapture;
-	private static VideoCapture videoCapture;
+	private static VideoCapture<Recorder> videoCapture;
 	private static boolean isRecording = false;
 	PreviewView viewFinder;
 	Preview preview;
@@ -114,7 +118,9 @@ public class TiCameraXActivity extends TiBaseActivity implements CameraXConfig.P
 	static int targetResolutionWidth = -1;
 	static int targetResolutionHeight = -1;
 	private OrientationEventListener orientationEventListener;
-	private int lastDisplayOrientation = 0;
+	// Last known physical device rotation, as a Surface.ROTATION_* constant. Single source of truth
+	// for the rotation applied to the capture use cases.
+	private volatile int deviceTargetRotation = Surface.ROTATION_0;
 
 	public static void takePicture()
 	{
@@ -141,6 +147,14 @@ public class TiCameraXActivity extends TiBaseActivity implements CameraXConfig.P
 				errorCallback.callAsync(callbackContext, dict);
 				return;
 			}
+		}
+
+		// This runs on the Kroll runtime thread. runOnUiThread() executes inline when already on the
+		// UI thread, otherwise it enqueues ahead of takePicture()'s own main thread post, so the
+		// capture always uses the latest known device orientation.
+		final TiCameraXActivity activity = cameraActivity;
+		if (activity != null) {
+			activity.runOnUiThread(activity::applyTargetRotation);
 		}
 
 		imageCapture.takePicture(outputFileOptions, executor, new OnImageSavedCallback()
@@ -276,6 +290,10 @@ public class TiCameraXActivity extends TiBaseActivity implements CameraXConfig.P
 			}
 		};
 
+		// Best effort top-up. The recording's orientation is primarily set when the "videoCapture"
+		// use case is built/bound and kept up to date by the orientation listener.
+		cameraActivity.runOnUiThread(cameraActivity::applyTargetRotation);
+
 		if (cameraActivity.hasAudioRecorderPermissions()) {
 			recording = pendingRecording.withAudioEnabled().start(executor, vre);
 		} else {
@@ -349,6 +367,42 @@ public class TiCameraXActivity extends TiBaseActivity implements CameraXConfig.P
 		return result;
 	}
 
+	private static int surfaceRotationFromDegrees(int degrees)
+	{
+		// Convert physical device orientation (degrees) to a Surface rotation constant.
+		// This avoids relying on display rotation which is wrong when orientation-lock is on.
+		// OrientationEventListener 90 = tilted CCW (top-left) = display ROTATION_270.
+		// OrientationEventListener 270 = tilted CW (top-right) = display ROTATION_90.
+		if (degrees >= 315 || degrees < 45) {
+			return Surface.ROTATION_0;
+		} else if (degrees < 135) {
+			return Surface.ROTATION_270;
+		} else if (degrees < 225) {
+			return Surface.ROTATION_180;
+		}
+		return Surface.ROTATION_90;
+	}
+
+	private static int degreesFromSurfaceRotation(int rotation)
+	{
+		switch (rotation) {
+			case Surface.ROTATION_270:
+				return 90;
+			case Surface.ROTATION_180:
+				return 180;
+			case Surface.ROTATION_90:
+				return 270;
+			default:
+				return 0;
+		}
+	}
+
+	private static int angleDifference(int firstDegrees, int secondDegrees)
+	{
+		int difference = Math.abs(firstDegrees - secondDegrees) % 360;
+		return (difference > 180) ? (360 - difference) : difference;
+	}
+
 	public static void setZoomLevel(float value)
 	{
 		camera.getCameraControl().setZoomRatio(value);
@@ -379,6 +433,11 @@ public class TiCameraXActivity extends TiBaseActivity implements CameraXConfig.P
 		super.onCreate(savedInstanceState);
 		Activity activity = TiApplication.getAppCurrentActivity();
 		localOverlayProxy = overlayProxy;
+
+		// Best-effort seed. The orientation sensor corrects this as soon as it reports, which is
+		// required when the system orientation-lock pins the display rotation to ROTATION_0.
+		deviceTargetRotation = getWindowManager().getDefaultDisplay().getRotation();
+		createOrientationEventListener();
 
 		try {
 			int idLayout = TiRHelper.getResource("layout.titanium_ui_camera");
@@ -415,45 +474,7 @@ public class TiCameraXActivity extends TiBaseActivity implements CameraXConfig.P
 	@SuppressLint({ "RestrictedApi", "CheckResult", "WrongConstant" })
 	private void startCamera()
 	{
-		int rotation = getWindowManager().getDefaultDisplay().getRotation();
-
 		Activity activity = TiApplication.getAppCurrentActivity();
-
-		orientationEventListener = new OrientationEventListener(activity)
-		{
-			@Override
-			public void onOrientationChanged(int orientation)
-			{
-				if (orientationEventListener == null || orientation == ORIENTATION_UNKNOWN) {
-					return;
-				}
-				// Convert physical device orientation (degrees) to a Surface rotation constant.
-				// This avoids relying on display rotation which is wrong when orientation-lock is on.
-				// OrientationEventListener 90 = tilted CCW (top-left) = display ROTATION_270.
-				// OrientationEventListener 270 = tilted CW (top-right) = display ROTATION_90.
-				int rotation;
-				if (orientation >= 315 || orientation < 45) {
-					rotation = Surface.ROTATION_0;
-				} else if (orientation >= 45 && orientation < 135) {
-					rotation = Surface.ROTATION_270;
-				} else if (orientation >= 135 && orientation < 225) {
-					rotation = Surface.ROTATION_180;
-				} else {
-					rotation = Surface.ROTATION_90;
-				}
-				if (lastDisplayOrientation != rotation) {
-					imageCapture.setTargetRotation(rotation);
-					lastDisplayOrientation = rotation;
-				}
-
-			}
-		};
-		if (orientationEventListener.canDetectOrientation()) {
-			orientationEventListener.enable();
-		} else {
-			orientationEventListener.disable();
-			orientationEventListener = null;
-		}
 
 		ListenableFuture cameraProviderFuture = ProcessCameraProvider.getInstance(activity);
 		cameraProviderFuture.addListener(() -> {
@@ -485,7 +506,6 @@ public class TiCameraXActivity extends TiBaseActivity implements CameraXConfig.P
 					Recorder recorder = new Recorder.Builder()
 						.setQualitySelector(qualitySelector)
 						.build();
-					VideoCapture<Recorder> videoCapture;
 					if (saveToPhotoGallery) {
 						// save to gallery / media storage folder
 						ContentValues contentValues = new ContentValues();
@@ -501,7 +521,9 @@ public class TiCameraXActivity extends TiBaseActivity implements CameraXConfig.P
 						if (videoMaximumSize > 0) {
 							mediaStoreOutputOptions.setFileSizeLimit(videoMaximumSize);
 						}
-						videoCapture = VideoCapture.withOutput(recorder);
+						videoCapture = new VideoCapture.Builder<Recorder>(recorder)
+							.setTargetRotation(deviceTargetRotation)
+							.build();
 						pendingRecording = videoCapture.getOutput()
 							.prepareRecording(activity, mediaStoreOutputOptions.build());
 					} else {
@@ -514,7 +536,9 @@ public class TiCameraXActivity extends TiBaseActivity implements CameraXConfig.P
 						if (videoMaximumSize > 0) {
 							fileOutputOptions.setFileSizeLimit(videoMaximumSize);
 						}
-						videoCapture = VideoCapture.withOutput(recorder);
+						videoCapture = new VideoCapture.Builder<Recorder>(recorder)
+							.setTargetRotation(deviceTargetRotation)
+							.build();
 						pendingRecording = videoCapture.getOutput()
 							.prepareRecording(activity, fileOutputOptions.build());
 					}
@@ -522,6 +546,7 @@ public class TiCameraXActivity extends TiBaseActivity implements CameraXConfig.P
 					camera = cameraProvider.bindToLifecycle(this, cameraSelector, videoCapture, preview);
 				} else {
 					// photo
+					int rotation = deviceTargetRotation;
 					ImageCapture.Builder imageCaptureBuilder = new ImageCapture.Builder()
 						.setFlashMode(cameraFlashMode)
 						.setTargetRotation(rotation);
@@ -543,6 +568,9 @@ public class TiCameraXActivity extends TiBaseActivity implements CameraXConfig.P
 					imageCapture = imageCaptureBuilder.build();
 					camera = cameraProvider.bindToLifecycle(this, cameraSelector, imageCapture, preview);
 				}
+				// Close the race between the orientation sensor's first report and this callback:
+				// the sensor may have updated "deviceTargetRotation" while the camera was binding.
+				applyTargetRotation();
 				preview.setSurfaceProvider(viewFinder.getSurfaceProvider());
 				if (allowZoom) {
 					// zoom gesture
@@ -583,11 +611,61 @@ public class TiCameraXActivity extends TiBaseActivity implements CameraXConfig.P
 		}, ContextCompat.getMainExecutor(activity));
 	}
 
+	// Must be called on the UI thread. ImageCapture/VideoCapture setTargetRotation() is @UiThread.
+	private void applyTargetRotation()
+	{
+		int rotation = deviceTargetRotation;
+		ImageCapture currentImageCapture = imageCapture;
+		if (currentImageCapture != null) {
+			currentImageCapture.setTargetRotation(rotation);
+		}
+		VideoCapture<Recorder> currentVideoCapture = videoCapture;
+		if (currentVideoCapture != null) {
+			currentVideoCapture.setTargetRotation(rotation);
+		}
+	}
+
+	private void createOrientationEventListener()
+	{
+		// Use SENSOR_DELAY_UI so the first sample arrives well before the camera finishes binding.
+		orientationEventListener = new OrientationEventListener(this, SensorManager.SENSOR_DELAY_UI)
+		{
+			@Override
+			public void onOrientationChanged(int orientation)
+			{
+				if (orientation == ORIENTATION_UNKNOWN) {
+					return;
+				}
+				int rotation = surfaceRotationFromDegrees(orientation);
+				if (rotation == deviceTargetRotation) {
+					return;
+				}
+
+				// Only leave the current quadrant once the device is clearly within the next one,
+				// so holding it near a 45 degree boundary doesn't flip the rotation back and forth.
+				int currentDegrees = degreesFromSurfaceRotation(deviceTargetRotation);
+				if (angleDifference(orientation, currentDegrees) < (45 + ROTATION_HYSTERESIS_DEGREES)) {
+					return;
+				}
+
+				deviceTargetRotation = rotation;
+				applyTargetRotation();
+			}
+		};
+		if (!orientationEventListener.canDetectOrientation()) {
+			orientationEventListener.disable();
+			orientationEventListener = null;
+		}
+	}
+
 	@Override
 	protected void onResume()
 	{
 		super.onResume();
 		cameraActivity = this;
+		if (orientationEventListener != null) {
+			orientationEventListener.enable();
+		}
 		if (localOverlayProxy != null) {
 			View overlayView = localOverlayProxy.getOrCreateView().getNativeView();
 			ViewGroup parent = (ViewGroup) overlayView.getParent();
@@ -597,6 +675,17 @@ public class TiCameraXActivity extends TiBaseActivity implements CameraXConfig.P
 			layout.addView(overlayView, new FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT,
 				FrameLayout.LayoutParams.MATCH_PARENT));
 		}
+	}
+
+	@Override
+	protected void onPause()
+	{
+		// Stop listening while backgrounded. Guarantees a previous camera activity can no longer
+		// update the use cases of the one replacing it, since onPause() always runs first.
+		if (orientationEventListener != null) {
+			orientationEventListener.disable();
+		}
+		super.onPause();
 	}
 
 	@Override
@@ -628,11 +717,9 @@ public class TiCameraXActivity extends TiBaseActivity implements CameraXConfig.P
 	@Override
 	public void finish()
 	{
+		// Note: This can be called from a background thread. The orientation listener is torn down
+		// in onPause()/onDestroy() instead, which are guaranteed to run on the UI thread.
 		overlayProxy = null;
-		if (orientationEventListener != null) {
-			orientationEventListener.disable();
-			orientationEventListener = null;
-		}
 		super.finish();
 	}
 
